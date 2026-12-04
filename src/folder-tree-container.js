@@ -68,7 +68,7 @@ async function injectFolderTreeShell() {
     // 监听点击tab-option事件
     sidebarTabOptionsEl.addEventListener('click', (e) => {
       // 如果点击的是文档树tab-option
-      if (e.target.classList.contains('plugin-folder-tree-tab-option')) {
+      if (e.target instanceof Element && e.target.classList.contains('plugin-folder-tree-tab-option')) {
         if (!sidebarTabOptionsEl.classList.contains('plugin-folder-tree-selected')) {
           // 移除其他插件的选中标记（让CSS来控制显示/隐藏）
           hideOtherPlugins(sidebarTabOptionsEl, 'plugin-folder-tree-selected');

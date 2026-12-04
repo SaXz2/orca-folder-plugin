@@ -11,6 +11,32 @@ declare global {
   }
 }
 
+/**
+ * 把事件 target 归一化成 Element。
+ * 拖拽文本选区时 dragstart 的 target 可能是 Text 节点（没有 closest 方法），
+ * 拖整篇文档时还可能是 Document，直接调用 closest 会抛 TypeError。
+ */
+function resolveEventElement(target: EventTarget | null | undefined): Element | null {
+  if (!target) return null;
+  const node = target as Node;
+  const nodeType = (node as any).nodeType;
+
+  if (nodeType === 1) return node as Element;
+
+  // 文本节点 / 文档片段：取父元素
+  if (nodeType === 3 || nodeType === 11) {
+    const parent = (node as any).parentElement;
+    return parent && parent.nodeType === 1 ? parent : null;
+  }
+
+  // Document：退回到 body
+  if (nodeType === 9) {
+    return (node as Document).body ?? null;
+  }
+
+  return null;
+}
+
 class FolderTreeRenderer {
   private core: FolderTreeCore;
   private container: HTMLElement | null = null;
@@ -33,7 +59,8 @@ class FolderTreeRenderer {
    */
   private setupGlobalDragListener(): void {
     document.addEventListener('dragstart', (e) => {
-      const target = e.target as HTMLElement;
+      const target = resolveEventElement(e.target); // e.target 可能是 Text 节点或 Document
+      if (!target) return;
 
       // 检查是否是拖拽块或手柄
       const blockEl = target.closest('.orca-block[data-id]') || target.closest('[data-id]');
@@ -1035,7 +1062,8 @@ class FolderTreeRenderer {
 
     // 使用捕获阶段处理，允许拖到根级空白区域创建根级文档
     content.addEventListener('drop', async (e) => {
-      const target = e.target as HTMLElement;
+      const target = resolveEventElement(e.target); // e.target 可能是 Text 节点或 Document
+      if (!target) return;
       
       // 检查是否真的拖到了根级空白区域（不是任何项目或子区域）
       const clickedOnItem = target.closest('.folder-tree-item');
@@ -1899,7 +1927,7 @@ class FolderTreeRenderer {
     if (draggedDoc) {
       const targetDoc = this.core.getDocumentById(targetId);
       // 读取指示线意图（优先采用 setupDragDrop 计算的 insertIntent）
-      const dropTargetEl = (e.target as HTMLElement)?.closest('.folder-tree-item') as HTMLElement | null;
+      const dropTargetEl = resolveEventElement(e.target)?.closest('.folder-tree-item') as HTMLElement | null;
       const wantInsertBefore = insertIntent ? insertIntent === 'before' : (!!dropTargetEl && dropTargetEl.classList.contains('drag-insert-before'));
       const wantInsertAfter  = insertIntent ? insertIntent === 'after'  : (!!dropTargetEl && dropTargetEl.classList.contains('drag-insert-after'));
 
