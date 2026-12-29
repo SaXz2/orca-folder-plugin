@@ -1601,22 +1601,13 @@ class FolderTreeRenderer {
       }
 
       if (insertIntent) {
-        // 有插入意图，在目标同级排序
-        const parentForOrder = targetParentId;
-
         // 如果不同父级，先移动到目标父级
         if (draggedItem.parentId !== targetParentId) {
           const moved = await this.core.moveItem(draggedId, targetParentId);
           if (!moved) return false;
         }
 
-        // 在同级重新排序
-        if (parentForOrder !== null) {
-          return await this.reorderItemsInParent(draggedId, targetId, parentForOrder);
-        } else {
-          // 根级项目排序
-          return await this.reorderRootItems(draggedId, targetId, insertIntent);
-        }
+        return await this.reorderSiblings([draggedId], targetParentId, targetId, insertIntent);
       } else {
         // 无插入意图，移动到目标内部
         // 防止笔记本嵌套：笔记本不能被移动到任何容器内部
@@ -1636,43 +1627,28 @@ class FolderTreeRenderer {
   }
 
   /**
-   * 在指定父级中重新排序项目
+   * 在同级插入一组项目。parentId 为 null 表示根级，targetId 为 null 表示父级的首尾。
    */
-  private async reorderItemsInParent(draggedId: string, targetId: string, parentId: string): Promise<boolean> {
-    const parent = this.core.getItemById(parentId);
-    if (!parent || !parent.children) return false;
+  private async reorderSiblings(
+    itemIds: string[],
+    parentId: string | null,
+    targetId: string | null,
+    insertIntent: 'before' | 'after'
+  ): Promise<boolean> {
+    const siblings = parentId === null ? this.core.getRootItems() : this.core.getItemChildren(parentId);
+    const moving = new Set(itemIds);
+    // 先移除再定位，避免从上往下拖时目标索引偏移。若项目已不在同级，放弃排序。
+    const remaining = siblings.map(item => item.id).filter(id => !moving.has(id));
+    if (remaining.length + moving.size !== siblings.length) return false;
 
-    const siblingIds = [...parent.children];
-    const draggedIndex = siblingIds.indexOf(draggedId);
-    const targetIndex = siblingIds.indexOf(targetId);
-
-    if (draggedIndex === -1 || targetIndex === -1) return false;
-
-    // 移动到目标位置
-    const [movedId] = siblingIds.splice(draggedIndex, 1);
-    siblingIds.splice(targetIndex, 0, movedId);
-
-    return await this.core.reorderItems(parentId, siblingIds);
-  }
-
-  /**
-   * 重新排序根级项目
-   */
-  private async reorderRootItems(draggedId: string, targetId: string, insertIntent: 'before' | 'after'): Promise<boolean> {
-    const rootItems = this.core.getRootItems();
-    const rootIds = rootItems.map(item => item.id);
-
-    const draggedIndex = rootIds.indexOf(draggedId);
-    const targetIndex = rootIds.indexOf(targetId);
-
-    if (draggedIndex === -1 || targetIndex === -1) return false;
-
-    // 移动到目标位置
-    const [movedId] = rootIds.splice(draggedIndex, 1);
-    const insertIndex = insertIntent === 'before' ? targetIndex : targetIndex + 1;
-    rootIds.splice(insertIndex, 0, movedId);
-
-    return await this.core.reorderItems(null, rootIds);
+    let insertIndex = insertIntent === 'before' ? 0 : remaining.length;
+    if (targetId !== null) {
+      const targetIndex = remaining.indexOf(targetId);
+      if (targetIndex === -1) return false;
+      insertIndex = insertIntent === 'before' ? targetIndex : targetIndex + 1;
+    }
+    remaining.splice(insertIndex, 0, ...moving);
+    return await this.core.reorderItems(parentId, remaining);
   }
 
   /**
@@ -1877,44 +1853,26 @@ class FolderTreeRenderer {
     // 处理从 Orca 编辑区拖拽的块
     if (blockIds.length > 0) {
       console.log('[Folder Tree] Dropping Orca blocks into target:', blockIds, 'targetId:', targetId, 'targetType:', targetType, 'insertIntent:', insertIntent);
-      for (const blockId of blockIds) {
-        if (insertIntent) {
-          const targetDoc = this.core.getDocumentById(targetId);
-          if (targetType === 'notebook') {
-            const newDocId = await this.createDocumentFromBlock(blockId, targetId);
-            if (newDocId) {
-              const notebook = this.core.getNotebookById(targetId);
-              const insertIndex = insertIntent === 'before' ? 0 : (notebook?.children?.length || 0);
-              const currentIndex = notebook?.children?.indexOf(newDocId) ?? -1;
-              if (notebook?.children && currentIndex !== -1) {
-                notebook.children.splice(currentIndex, 1);
-              }
-              if (notebook && notebook.children) {
-                notebook.children.splice(insertIndex, 0, newDocId);
-                const success = await this.core.reorderDocuments(targetId, notebook.children);
-                if (success) {
-                  (window as any).orca.notify('success', '移动成功');
-                  this.render();
-                }
-              }
-            }
-          } else {
-            const parentForNew = targetType === 'document' ? (targetDoc?.parentId || '') : targetId;
-            if (parentForNew) {
-              const newDocId = await this.createDocumentFromBlock(blockId, parentForNew);
-              if (newDocId) {
-                const parentForOrder = targetDoc?.parentId || parentForNew;
-                await this.reorderDocuments(newDocId, targetId, parentForOrder);
-                this.render();
-              }
-            }
-          }
-        } else {
-          // 无插入意图：嵌入目标项内部
-          if (targetType === 'document') {
-            await this.core.ensureFolder(targetId);
-          }
-          await this.createDocumentFromBlock(blockId, targetId);
+      const target = this.core.getItemById(targetId);
+      if (target) {
+        // 文档和文件夹边缘插入同级，保留根级的 null。笔记本边缘插入其内部首尾。
+        const insertBeside = insertIntent && target.type !== 'notebook';
+        const parentId = insertBeside ? target.parentId : targetId;
+        if (!insertIntent && target.type === 'document' && !(await this.core.ensureFolder(targetId))) {
+          (window as any).orca.notify('error', '无法将目标文档转换为文件夹，已停止导入');
+          this.currentDraggedBlockId = null;
+          return;
+        }
+
+        const newIds: string[] = [];
+        for (const blockId of blockIds) {
+          const newId = await this.createDocumentFromBlock(blockId, parentId);
+          if (newId) newIds.push(newId);
+        }
+        if (insertIntent && newIds.length > 0) {
+          const success = await this.reorderSiblings(newIds, parentId, insertBeside ? targetId : null, insertIntent);
+          if (!success) (window as any).orca.notify('error', '文档已导入，但排序失败');
+          this.render();
         }
       }
       this.currentDraggedBlockId = null;
@@ -2074,7 +2032,7 @@ class FolderTreeRenderer {
     try {
       console.log('[Folder Tree] 正在通过API获取块信息:', blockId);
 
-      // 防重检查：目标目录下是否已存在具有相同 blockId 的文档
+      // 只返回本次新建的 ID，避免拖入重复块时移动已有文档。
       if (targetId) {
         const existingChildren = this.core.getItemChildren(targetId);
         const duplicate = existingChildren.find(item => item.blockId === blockId);
@@ -2083,7 +2041,7 @@ class FolderTreeRenderer {
           (window as any).orca.notify('info', `「${duplicate.name}」已存在于目标目录中，无需重复添加`);
           await this.expandItemAndParents(targetId);
           this.render();
-          return duplicate.id;
+          return null;
         }
       } else {
         const rootItems = this.core.getRootItems();
@@ -2091,7 +2049,7 @@ class FolderTreeRenderer {
         if (duplicate) {
           console.warn('[Folder Tree] 根级目录下已存在该块:', blockId, duplicate.name);
           (window as any).orca.notify('info', `「${duplicate.name}」已存在于根级目录中，无需重复添加`);
-          return duplicate.id;
+          return null;
         }
       }
 
